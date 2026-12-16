@@ -446,15 +446,16 @@ namespace strumpack {
       return b;
     }
 
-    /** Environment variable STRUMPACK_GPU_SOLVE_INV (read once). 1: after
+    /** Environment variable STRUMPACK_GPU_SOLVE_INV (read once). After
      * the factorization the device copy of F11 of every large front
-     * (dim_sep above 32) is overwritten by its explicit inverse, computed
-     * on the device as the solution of F11 X = I with the factors, and the
-     * device solve applies it with one gemm in place of two trsm. Needs
-     * STRUMPACK_GPU_SOLVE. */
-    inline bool solve_inv() {
-      static const bool v = std::getenv("STRUMPACK_GPU_SOLVE_INV") &&
-        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE_INV")) != 0;
+     * (dim_sep above 32) is overwritten by explicit inverses, computed on
+     * the device from the LU factors, and the device solve multiplies with
+     * them in place of two trsm. 1: the full inverse inv(A11), one gemm.
+     * 2: inv(L11) in the strict lower and inv(U11) in the upper triangle
+     * of the same array, two trmm (not batched). Needs STRUMPACK_GPU_SOLVE. */
+    inline int solve_inv() {
+      static const int v = std::getenv("STRUMPACK_GPU_SOLVE_INV") ?
+        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE_INV")) : 0;
       return v;
     }
 
@@ -522,6 +523,15 @@ namespace strumpack {
     trsm(Handle& handle, Side side, UpLo uplo,
          Trans trans, Diag diag, const scalar_t alpha,
          DenseMatrix<scalar_t>& A, DenseMatrix<scalar_t>& B);
+
+    /** C = alpha op(A) B (side left) or alpha B op(A) (side right), A
+     * triangular, C may be B. cublas<t>trmm is out of place. On SYCL, B is
+     * copied to C if they differ and oneMKL trmm (in place) acts on C. */
+    template<typename scalar_t> void
+    trmm(Handle& handle, Side side, UpLo uplo,
+         Trans trans, Diag diag, const scalar_t alpha,
+         const DenseMatrix<scalar_t>& A, const DenseMatrix<scalar_t>& B,
+         DenseMatrix<scalar_t>& C);
 
     template<typename scalar_t,
              typename real_t=typename RealType<scalar_t>::value_type> int

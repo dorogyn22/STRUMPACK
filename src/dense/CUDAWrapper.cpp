@@ -787,6 +787,47 @@ namespace strumpack {
                        DenseMatrix<std::complex<double>>&,
                        DenseMatrix<std::complex<double>>&);
 
+    static void trmm(cublasHandle_t& h, cublasSideMode_t sd, cublasFillMode_t ul,
+                     cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                     const float* al, const float* A, int lda, const float* B, int ldb, float* C, int ldc) {
+      gpu_check(cublasStrmm(h, sd, ul, tr, dg, m, n, al, A, lda, B, ldb, C, ldc));
+    }
+    static void trmm(cublasHandle_t& h, cublasSideMode_t sd, cublasFillMode_t ul,
+                     cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                     const double* al, const double* A, int lda, const double* B, int ldb, double* C, int ldc) {
+      gpu_check(cublasDtrmm(h, sd, ul, tr, dg, m, n, al, A, lda, B, ldb, C, ldc));
+    }
+    static void trmm(cublasHandle_t& h, cublasSideMode_t sd, cublasFillMode_t ul,
+                     cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                     const std::complex<float>* al, const std::complex<float>* A, int lda,
+                     const std::complex<float>* B, int ldb, std::complex<float>* C, int ldc) {
+      gpu_check(cublasCtrmm(h, sd, ul, tr, dg, m, n, reinterpret_cast<const cuComplex*>(al),
+                            reinterpret_cast<const cuComplex*>(A), lda, reinterpret_cast<const cuComplex*>(B), ldb,
+                            reinterpret_cast<cuComplex*>(C), ldc));
+    }
+    static void trmm(cublasHandle_t& h, cublasSideMode_t sd, cublasFillMode_t ul,
+                     cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                     const std::complex<double>* al, const std::complex<double>* A, int lda,
+                     const std::complex<double>* B, int ldb, std::complex<double>* C, int ldc) {
+      gpu_check(cublasZtrmm(h, sd, ul, tr, dg, m, n, reinterpret_cast<const cuDoubleComplex*>(al),
+                            reinterpret_cast<const cuDoubleComplex*>(A), lda, reinterpret_cast<const cuDoubleComplex*>(B), ldb,
+                            reinterpret_cast<cuDoubleComplex*>(C), ldc));
+    }
+    template<typename scalar_t> void
+    trmm(Handle& handle, Side side, UpLo uplo, Trans trans, Diag diag, const scalar_t alpha,
+         const DenseMatrix<scalar_t>& A, const DenseMatrix<scalar_t>& B, DenseMatrix<scalar_t>& C) {
+      trmm(get_cublas_handle(handle), S2cuOp(side), U2cuOp(uplo), T2cuOp(trans), D2cuOp(diag),
+           C.rows(), C.cols(), &alpha, A.data(), A.ld(), B.data(), B.ld(), C.data(), C.ld());
+    }
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const float, const DenseMatrix<float>&,
+                       const DenseMatrix<float>&, DenseMatrix<float>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const double, const DenseMatrix<double>&,
+                       const DenseMatrix<double>&, DenseMatrix<double>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const std::complex<float>, const DenseMatrix<std::complex<float>>&,
+                       const DenseMatrix<std::complex<float>>&, DenseMatrix<std::complex<float>>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const std::complex<double>, const DenseMatrix<std::complex<double>>&,
+                       const DenseMatrix<std::complex<double>>&, DenseMatrix<std::complex<double>>&);
+
     static void trsm_bat(cublasHandle_t h, cublasSideMode_t sd, cublasFillMode_t ul,
                          cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
                          const float* alpha, const float* const* A, int lda,

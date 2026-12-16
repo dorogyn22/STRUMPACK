@@ -85,6 +85,12 @@ namespace strumpack {
     swap_rhs(int N, int nrhs, unsigned int nf,
              FrontData<T>* dfd, AssembleData<T>* dad);
 
+    /** out(i,j) = lo(i,j) for i > j and up(i,j) otherwise, d by d, leading
+     * dimension d. Packs inv(L11) (strict lower) and inv(U11) (upper) into
+     * one array, for STRUMPACK_GPU_SOLVE_INV=2. */
+    template<typename T> void
+    tri_merge(int d, const T* lo, const T* up, T* out);
+
   } // end namespace gpu
 } // end namespace strumpack
 

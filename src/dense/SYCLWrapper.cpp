@@ -441,6 +441,25 @@ namespace strumpack {
         (get_sycl_queue(handle), S2MKLOp(side), U2MKLOp(uplo), T2MKLOp(trans), D2MKLOp(diag),
          B.rows(), B.cols(), alpha, A.data(), A.ld(), B.data(), B.ld());
     }
+    template<typename scalar_t> void
+    trmm(Handle& handle, Side side, UpLo uplo, Trans trans, Diag diag, const scalar_t alpha,
+         const DenseMatrix<scalar_t>& A, const DenseMatrix<scalar_t>& B, DenseMatrix<scalar_t>& C) {
+      auto& q = get_sycl_queue(handle);
+      if (B.data() != C.data())
+        q.ext_oneapi_memcpy2d(C.data(), C.ld()*sizeof(scalar_t), B.data(), B.ld()*sizeof(scalar_t),
+                              C.rows()*sizeof(scalar_t), C.cols());
+      oneapi::mkl::blas::column_major::trmm
+        (q, S2MKLOp(side), U2MKLOp(uplo), T2MKLOp(trans), D2MKLOp(diag),
+         C.rows(), C.cols(), alpha, A.data(), A.ld(), C.data(), C.ld());
+    }
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const float, const DenseMatrix<float>&,
+                       const DenseMatrix<float>&, DenseMatrix<float>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const double, const DenseMatrix<double>&,
+                       const DenseMatrix<double>&, DenseMatrix<double>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const std::complex<float>, const DenseMatrix<std::complex<float>>&,
+                       const DenseMatrix<std::complex<float>>&, DenseMatrix<std::complex<float>>&);
+    template void trmm(Handle&, Side, UpLo, Trans, Diag, const std::complex<double>, const DenseMatrix<std::complex<double>>&,
+                       const DenseMatrix<std::complex<double>>&, DenseMatrix<std::complex<double>>&);
     template void trsm(Handle&, Side, UpLo, Trans, Diag, const float,
                        DenseMatrix<float>&, DenseMatrix<float>&);
     template void trsm(Handle&, Side, UpLo, Trans, Diag, const double,

@@ -875,7 +875,22 @@ namespace strumpack {
         });
     }
 
+    template<typename T> void
+    tri_merge(int d, const T* lo, const T* up, T* out) {
+      const std::size_t N = std::size_t(d)*d;
+      get_sycl_queue().parallel_for
+        (sycl::nd_range<1>(sycl::range<1>((N+255)/256*256), sycl::range<1>(256)),
+         [=](sycl::nd_item<1> it) {
+          const std::size_t k = it.get_group(0)*it.get_local_range(0) + it.get_local_id(0);
+          if (k < N) out[k] = (k % d > k / d) ? lo[k] : up[k];
+        });
+    }
+
     // explicit template instantiations
+    template void tri_merge(int, const float*, const float*, float*);
+    template void tri_merge(int, const double*, const double*, double*);
+    template void tri_merge(int, const std::complex<float>*, const std::complex<float>*, std::complex<float>*);
+    template void tri_merge(int, const std::complex<double>*, const std::complex<double>*, std::complex<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);

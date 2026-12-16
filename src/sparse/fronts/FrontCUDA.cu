@@ -730,7 +730,28 @@ namespace strumpack {
       gpu_check(cudaPeekAtLastError());
     }
 
+    template<typename T> __global__ void
+    tri_merge_kernel(int d, const T* lo, const T* up, T* out) {
+      for (std::size_t k=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x; k<std::size_t(d)*d;
+           k+=std::size_t(gridDim.x)*blockDim.x)
+        out[k] = (k % d > k / d) ? lo[k] : up[k];
+    }
+
+    template<typename T> void
+    tri_merge(int d, const T* lo, const T* up, T* out) {
+      using T_ = typename cuda_type<T>::value_type;
+      const std::size_t N = std::size_t(d)*d;
+      tri_merge_kernel<T_><<<std::min<std::size_t>((N+255)/256, 65535), 256>>>
+        (d, reinterpret_cast<const T_*>(lo), reinterpret_cast<const T_*>(up),
+         reinterpret_cast<T_*>(out));
+      gpu_check(cudaPeekAtLastError());
+    }
+
     // explicit template instantiations
+    template void tri_merge(int, const float*, const float*, float*);
+    template void tri_merge(int, const double*, const double*, double*);
+    template void tri_merge(int, const std::complex<float>*, const std::complex<float>*, std::complex<float>*);
+    template void tri_merge(int, const std::complex<double>*, const std::complex<double>*, std::complex<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
