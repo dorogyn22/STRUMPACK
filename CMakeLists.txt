@@ -637,12 +637,13 @@ endif()
 
 if(MKL_FOUND)
   # target_link_libraries(strumpack PUBLIC MKL::MKL MKL::MKL_SYCL)
-  target_include_directories(strumpack INTERFACE "${MKL_ROOT}/include")
-  target_link_libraries(strumpack INTERFACE "${MKL_ROOT}/lib/libmkl_sycl.so")
-  target_link_libraries(strumpack INTERFACE "${MKL_ROOT}/lib/libmkl_sequential.so")
-  target_link_libraries(strumpack INTERFACE "${MKL_ROOT}/lib/libmkl_core.so")
-  target_link_libraries(strumpack INTERFACE "${MKL_ROOT}/lib/libmkl_intel_lp64.so")
-  target_link_libraries(strumpack INTERFACE "-lsycl -lpthread -lm -ldl")
+  ## PUBLIC, not INTERFACE: a shared libstrumpack must itself record oneMKL SYCL as needed, else it loads with undefined oneapi::mkl symbols
+  target_include_directories(strumpack PUBLIC "${MKL_ROOT}/include")
+  target_link_libraries(strumpack PUBLIC "${MKL_ROOT}/lib/libmkl_sycl.so")
+  target_link_libraries(strumpack PUBLIC "${MKL_ROOT}/lib/libmkl_sequential.so")
+  target_link_libraries(strumpack PUBLIC "${MKL_ROOT}/lib/libmkl_core.so")
+  target_link_libraries(strumpack PUBLIC "${MKL_ROOT}/lib/libmkl_intel_lp64.so")
+  target_link_libraries(strumpack PUBLIC "-lsycl -lpthread -lm -ldl")
 endif()
 
 # the order is important
