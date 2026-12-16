@@ -27,6 +27,7 @@
  *
  */
 
+#include <cstdlib>
 #include "FrontDense.hpp"
 #if defined(STRUMPACK_USE_MPI)
 #include "ExtendAdd.hpp"
@@ -253,13 +254,39 @@ namespace strumpack {
     return err_code;
   }
 
+  // Recursive LU without row pivoting of the block A(o:o+n,o:o+n). The signs of its diagonal are the inertia of a symmetric matrix (Sylvester). Used only when the environment variable STRUMPACK_NOPIV is set.
+  template<typename scalar_t> static void
+  lu_nopiv(DenseMatrix<scalar_t>& A, std::size_t o, std::size_t n) {
+    if (n <= 32) {
+      for (std::size_t k=0; k<n; k++)
+        for (std::size_t i=k+1; i<n; i++) {
+          A(o+i,o+k) /= A(o+k,o+k);
+          for (std::size_t j=k+1; j<n; j++)
+            A(o+i,o+j) -= A(o+i,o+k) * A(o+k,o+j);
+        }
+      return;
+    }
+    std::size_t h = n/2, r = n-h;
+    lu_nopiv(A, o, h);
+    DenseMatrixWrapper<scalar_t> A11(h,h,A,o,o), A12(h,r,A,o,o+h),
+      A21(r,h,A,o+h,o), A22(r,r,A,o+h,o+h);
+    trsm(Side::L, UpLo::L, Trans::N, Diag::U, scalar_t(1.), A11, A12);
+    trsm(Side::R, UpLo::U, Trans::N, Diag::N, scalar_t(1.), A11, A21);
+    gemm(Trans::N, Trans::N, scalar_t(-1.), A21, A12, scalar_t(1.), A22);
+    lu_nopiv(A, o+h, r);
+  }
+
   template<typename scalar_t,typename integer_t> ReturnCode
   FrontDense<scalar_t,integer_t>::factor_phase2
   (const SpMat_t& A, const Opts_t& opts,
    int etree_level, int task_depth) {
     ReturnCode err_code = ReturnCode::SUCCESS;
     if (dim_sep()) {
-      if (F11_.LU(piv_, task_depth))
+      if (std::getenv("STRUMPACK_NOPIV")) {
+        lu_nopiv(F11_, 0, F11_.rows());
+        piv_.resize(F11_.rows());
+        for (std::size_t i=0; i<piv_.size(); i++) piv_[i] = int(i+1);
+      } else if (F11_.LU(piv_, task_depth))
         err_code = ReturnCode::ZERO_PIVOT;
       if (opts.replace_tiny_pivots()) {
         auto thresh = opts.pivot_threshold();
