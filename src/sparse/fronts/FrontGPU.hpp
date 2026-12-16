@@ -103,6 +103,8 @@ namespace strumpack {
     // false when the host copy of the factors was skipped, F11_ etc.
     // then point to device memory and must not be dereferenced
     bool host_ok_ = true;
+    // diagonal of the LU factor F11 of a large front whose device copy was replaced by its inverse (STRUMPACK_GPU_SOLVE_INV with STRUMPACK_GPU_SOLVE=2), for node_inertia
+    std::vector<scalar_t> diag_;
     // on the root only: all device factors and pivots, and the data
     // for the device solve, built at the first solve
     gpu::DeviceMemory<scalar_t> dev_fac_;

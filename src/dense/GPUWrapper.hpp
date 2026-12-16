@@ -446,6 +446,18 @@ namespace strumpack {
       return b;
     }
 
+    /** Environment variable STRUMPACK_GPU_SOLVE_INV (read once). 1: after
+     * the factorization the device copy of F11 of every large front
+     * (dim_sep above 32) is overwritten by its explicit inverse, computed
+     * on the device as the solution of F11 X = I with the factors, and the
+     * device solve applies it with one gemm in place of two trsm. Needs
+     * STRUMPACK_GPU_SOLVE. */
+    inline bool solve_inv() {
+      static const bool v = std::getenv("STRUMPACK_GPU_SOLVE_INV") &&
+        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE_INV")) != 0;
+      return v;
+    }
+
     /** One group of cnt problems of equal shape for the grouped batched
      * wrappers. For trsm only m, n, lda, ldb are used. For gemm,
      * C(m,n) = alpha A(m,k) B(k,n) + beta C. */

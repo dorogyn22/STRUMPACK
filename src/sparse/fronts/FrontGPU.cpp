@@ -234,6 +234,9 @@ namespace strumpack {
   };
 
 
+  // Fronts with dim_sep up to this are small for the device solve (batched kernels). Larger ones go through the vendor calls and, with STRUMPACK_GPU_SOLVE_INV, hold the inverse of F11.
+  static constexpr std::size_t solve_nsmall = 32;   // [.] largest dim_sep of a small front
+
   /**
    * Device-synchronised phase timer of the device solve
    * (STRUMPACK_GPU_SOLVE_TIMING). Every phase is split in the host time
@@ -269,12 +272,12 @@ namespace strumpack {
 
     // One line per level, times in ms of launch plus wait. Then totals, with the sum of launch and of wait over all phases.
     void print(const std::vector<std::array<std::size_t,3>>& info, int nrhs,
-               bool batch, bool np, const std::size_t* calls) const {
+               bool batch, bool np, bool inv, const std::size_t* calls) const {
       std::size_t nf = 0, ns = 0, nl = 0;
       for (auto& a : info) { nf += a[0]; ns += a[1]; nl += a[2]; }
       double ph[2][NPH][2] = {}, lt[2] = {0, 0};
-      std::fprintf(stderr, "GPU_SOLVE_TIMING nrhs=%d levels=%zu fronts=%zu small=%zu large=%zu batch=%d nopiv=%d vendor_calls fwd=%zu bwd=%zu\n",
-                   nrhs, info.size(), nf, ns, nl, int(batch), int(np), calls[0], calls[1]);
+      std::fprintf(stderr, "GPU_SOLVE_TIMING nrhs=%d levels=%zu fronts=%zu small=%zu large=%zu batch=%d nopiv=%d inv=%d vendor_calls fwd=%zu bwd=%zu\n",
+                   nrhs, info.size(), nf, ns, nl, int(batch), int(np), int(inv), calls[0], calls[1]);
       std::fprintf(stderr, "[ms]  lvl   nf small large |  fwd zero     ea  small  large |  bwd small  large   extr\n");
       for (std::size_t l=0; l<info.size(); l++) {
         double v[2][NPH];
@@ -317,8 +320,9 @@ namespace strumpack {
       std::size_t ns = 0;             // [.] number of small fronts
       std::size_t upd = 0;            // [.] sum of dim_upd of the level
       std::size_t pos = 0;            // [.] index of the first front in the list of all fronts
+      std::size_t lo = 0, hi = 0;     // [.] rows of the rhs spanned by the large fronts, empty if lo == hi
     };
-    static constexpr std::size_t nsmall = 32;   // [.] fronts with dim_sep up to this use the batched kernels
+    static constexpr std::size_t nsmall = solve_nsmall;
 
     std::vector<Lvl> lv;
     std::unordered_map<const F_t*, std::size_t> pos;  // front to index in the list of all fronts
@@ -333,12 +337,14 @@ namespace strumpack {
     std::vector<gpu::AssembleData<scalar_t>> h_ad;
     gpu::DeviceMemory<gpu::AssembleData<scalar_t>> d_ad;
     gpu::DeviceMemory<scalar_t> d_b, d_bu[2], d_work;
+    gpu::DeviceMemory<scalar_t> d_t;              // copy of the rhs rows of the large fronts of a level, input of the inverse gemm (STRUMPACK_GPU_SOLVE_INV)
     std::int64_t lwork = 0;                       // [.] scalars of getrs scratch
 
     // grouped batched calls for the large fronts of a level (STRUMPACK_GPU_SOLVE_BATCH)
     struct Bat {
-      std::vector<gpu::BatchGrp> tr, gf, gb;      // trsm groups, forward gemm groups, backward gemm groups
+      std::vector<gpu::BatchGrp> tr, gf, gb, gi;  // trsm groups, forward gemm groups, backward gemm groups, inverse gemm groups
       scalar_t **trA = nullptr, **trB = nullptr;  // pointer arrays of the trsm: factor, rhs
+      scalar_t **trT = nullptr;                   // pointer array of the inverse gemm: copy of the rhs
       scalar_t **f21 = nullptr, **f12 = nullptr;  // pointer arrays of the gemm: F21 and F12
       scalar_t **rhs = nullptr, **upd = nullptr;  // pointer arrays of the gemm: rhs and update
     };
@@ -362,6 +368,11 @@ namespace strumpack {
         for (auto F : L.f) {
           pos[F] = Ntot++;
           L.upd += F->dim_upd();
+          if (F->dim_sep() > nsmall) {
+            const std::size_t a = F->sep_begin_, b = a + F->dim_sep();
+            L.lo = (L.lo == L.hi) ? a : std::min(L.lo, a);
+            L.hi = std::max(L.hi, b);
+          }
           Ioff.push_back(Isz);
           if (F->lchild_) Isz += F->lchild_->dim_upd();
           if (F->rchild_) Isz += F->rchild_->dim_upd();
@@ -406,6 +417,7 @@ namespace strumpack {
       d_bu[0] = gpu::DeviceMemory<scalar_t>(bu_size[0]);
       d_bu[1] = gpu::DeviceMemory<scalar_t>(bu_size[1]);
       d_work = gpu::DeviceMemory<scalar_t>(lwork);
+      if (gpu::solve_inv()) d_t = gpu::DeviceMemory<scalar_t>(n * nrhs);
       bu.assign(Ntot, nullptr);
       h_ad.clear();
       h_ad.reserve(Ntot);
@@ -448,9 +460,11 @@ namespace strumpack {
         for (auto& L : lv)
           for (std::size_t i=L.ns; i<L.f.size(); i++) {
             if (!L.f[i]->dim_sep()) continue;
-            ncalls[0] += (gpu::nopiv() ? 2 : 1) + (L.f[i]->dim_upd() ? 1 : 0);
+            ncalls[0] += (gpu::solve_inv() ? 1 : gpu::nopiv() ? 2 : 1) + (L.f[i]->dim_upd() ? 1 : 0);
             ncalls[1] += (L.f[i]->dim_upd() ? 1 : 0);
           }
+        if (gpu::solve_inv())
+          for (auto& L : lv) if (L.hi != L.lo) ncalls[0]++;
         return;
       }
       std::vector<scalar_t*> hp;
@@ -470,9 +484,15 @@ namespace strumpack {
         off[2*l] = hp.size();
         for (auto i : id) hp.push_back(L.f[i]->dfac_);
         for (auto i : id) hp.push_back(db + L.f[i]->sep_begin_);
+        if (gpu::solve_inv())
+          for (auto i : id) hp.push_back(static_cast<scalar_t*>(d_t) + L.f[i]->sep_begin_);
         for (auto i : id)
           if (!B.tr.empty() && B.tr.back().m == D1(i)) B.tr.back().cnt++;
           else B.tr.push_back({D1(i), nr, 0, D1(i), std::int64_t(n), 0, 1});
+        if (gpu::solve_inv())
+          for (auto i : id)
+            if (!B.gi.empty() && B.gi.back().m == D1(i)) B.gi.back().cnt++;
+            else B.gi.push_back({D1(i), nr, D1(i), D1(i), std::int64_t(n), std::int64_t(n), 1});
         std::vector<std::size_t> g2;
         for (auto i : id) if (D2(i)) g2.push_back(i);
         off[2*l+1] = hp.size();
@@ -488,7 +508,8 @@ namespace strumpack {
             B.gf.push_back({D2(i), nr, D1(i), D2(i), std::int64_t(n), D2(i), 1});
             B.gb.push_back({D1(i), nr, D2(i), D1(i), D2(i), std::int64_t(n), 1});
           }
-        ncalls[0] += 2 * B.tr.size() + B.gf.size();
+        if (gpu::solve_inv()) ncalls[0] += B.gi.size() + B.gf.size() + (L.hi != L.lo ? 1 : 0);
+        else ncalls[0] += 2 * B.tr.size() + B.gf.size();
         ncalls[1] += B.gb.size();
       }
       d_pa = gpu::PtrArray<scalar_t*>(hp.size());
@@ -497,7 +518,7 @@ namespace strumpack {
       for (std::size_t l=0; l<lv.size(); l++) {
         auto& B = bat[l];
         const std::size_t a = off[2*l], b = off[2*l+1], k = cnt[2*l], m = cnt[2*l+1];
-        B.trA = P + a;  B.trB = P + a + k;
+        B.trA = P + a;  B.trB = P + a + k;  B.trT = P + a + 2*k;
         B.f21 = P + b;  B.f12 = P + b + m;  B.rhs = P + b + 2*m;  B.upd = P + b + 3*m;
       }
     }
@@ -643,6 +664,48 @@ namespace strumpack {
     }
     gpu::trsm(h, Side::L, UpLo::L, Trans::N, Diag::U, scalar_t(1.), F11, F12);
     gpu::trsm(h, Side::L, UpLo::U, Trans::N, Diag::N, scalar_t(1.), F11, F12);
+  }
+
+  // A front for the inversion: dimension, device F11 (LU factors, overwritten by its inverse) and device pivots (null without pivoting).
+  template<typename scalar_t> struct InvFront {
+    std::size_t d;
+    scalar_t* a;
+    int* p;
+  };
+
+  // STRUMPACK_GPU_SOLVE_INV. Overwrites the device F11 of every front in fr (all with dim_sep above solve_nsmall) by inv(A11) = inv(U) inv(L) P, computed as the columns x_j of A11 x_j = e_j with the factors (Method A of Du Croz and Higham, IMA J. Numer. Anal. 12, 1992). The pivot swap is part of the inverse, so the solve needs no swap. The diagonal of U of each front is returned in dg, as node_inertia needs it when only the device holds the factors. Scratch: one n by n inverse, an identity source and the getrs work.
+  template<typename scalar_t> static void
+  invert_fronts(const std::vector<InvFront<scalar_t>>& fr,
+                std::vector<std::vector<scalar_t>>& dg) {
+    std::size_t nmax = 0;
+    std::int64_t lw = 0;
+    gpu::Handle h;
+    for (auto& F : fr) {
+      nmax = std::max(nmax, F.d);
+      lw = std::max(lw, gpu::getrs_buffersize<scalar_t>(h, Trans::N, F.d, F.d, F.d, F.d));
+    }
+    dg.assign(fr.size(), {});
+    if (!nmax) return;
+    gpu::DeviceMemory<scalar_t> X(nmax*nmax), ones(nmax), work(lw);
+    gpu::DeviceMemory<int> info(1);
+    std::vector<scalar_t> hones(nmax, scalar_t(1.));
+    gpu::copy_host_to_device(static_cast<scalar_t*>(ones), hones.data(), nmax);
+    for (std::size_t i=0; i<fr.size(); i++) {
+      const std::size_t d = fr[i].d;
+      std::vector<scalar_t> hf(d*d);
+      gpu::copy_device_to_host(hf.data(), fr[i].a, d*d);
+      dg[i].resize(d);
+      for (std::size_t j=0; j<d; j++) dg[i][j] = hf[j+j*d];
+      // identity: zeros, then ones copied onto the diagonal by a pitched copy
+      gpu::memset<scalar_t>(X, 0, d*d);
+      gpu::device_copy_2D(static_cast<scalar_t*>(X), (d+1)*sizeof(scalar_t),
+                          static_cast<scalar_t*>(ones), sizeof(scalar_t),
+                          sizeof(scalar_t), d, gpu::CopyDir::D2D);
+      DenseMatrixWrapper<scalar_t> A11(d, d, fr[i].a, d), Xm(d, d, X, d);
+      getrs_np<scalar_t>(h, A11, fr[i].p, Xm, info, work, lw);
+      gpu::copy_device_to_device(fr[i].a, static_cast<scalar_t*>(X), d*d);
+    }
+    gpu::synchronize_default_stream();
   }
 
   // No pivoting mode, on the host copy of a factored front. Sets identity pivots so every solve and node_inertia read a consistent array. Returns false and warns if a pivot is not finite or smaller than eps times the largest pivot of the front.
@@ -1058,6 +1121,20 @@ namespace strumpack {
             err_code = ReturnCode::ZERO_PIVOT;
             break;
           }
+        // the host copy and the inertia keep the LU factors, the device copy of F11 of the large fronts becomes the inverse
+        if (gmode && gpu::solve_inv()) {
+          std::vector<InvFront<scalar_t>> fr;
+          std::vector<FrontGPU*> fp;
+          for (auto F : L.f)
+            if (F->dim_sep() > solve_nsmall) {
+              fr.push_back({std::size_t(F->dim_sep()), F->dfac_, F->dpiv_});
+              fp.push_back(F);
+            }
+          std::vector<std::vector<scalar_t>> dg;
+          invert_fronts<scalar_t>(fr, dg);
+          if (!host_copy)
+            for (std::size_t i=0; i<fp.size(); i++) fp[i]->diag_ = std::move(dg[i]);
+        }
       } catch (const std::bad_alloc& e) {
         std::cerr << "Out of memory" << std::endl;
         abort();
@@ -1131,10 +1208,12 @@ namespace strumpack {
     const scalar_t* D = F11_.data();
     const int* P = piv_;
     if (!host_ok_) {
-      // only the device holds the factor, fetch F11 and the pivots
+      // only the device holds the factor, fetch F11 (the diagonal saved before its inversion, if inverted) and the pivots
       Fh.resize(n*n);
       ph.resize(n);
-      gpu::copy_device_to_host(Fh.data(), dfac_, n*n);
+      if (diag_.size())
+        for (std::size_t i=0; i<n; i++) Fh[i+i*n] = diag_[i];
+      else gpu::copy_device_to_host(Fh.data(), dfac_, n*n);
       if (dpiv_) gpu::copy_device_to_host(ph.data(), dpiv_, n);
       else std::iota(ph.begin(), ph.end(), 1);
       D = Fh.data();
@@ -1182,7 +1261,7 @@ namespace strumpack {
     auto& S = *sd_;
     const int nrhs = b.cols(), lvls = S.lv.size();
     const std::size_t n = b.rows();
-    const bool batch = gpu::solve_batch(), np = gpu::nopiv();
+    const bool batch = gpu::solve_batch(), np = gpu::nopiv(), inv = gpu::solve_inv();
     if (tm.on) gpu::synchronize_default_stream();
     auto ts = TM::clk::now();
     if (S.nrhs != nrhs) S.set_rhs(n, nrhs);
@@ -1191,7 +1270,7 @@ namespace strumpack {
       tm.setup = TM::sec(TM::clk::now() - ts);
     }
     tm.start(lvls);
-    scalar_t *db = S.d_b, *dwork = S.d_work;
+    scalar_t *db = S.d_b, *dwork = S.d_work, *dt = inv ? static_cast<scalar_t*>(S.d_t) : nullptr;
     int* dinfo = S.d_info;
     auto dad = static_cast<gpu::AssembleData<scalar_t>*>(S.d_ad);
     auto dfd = static_cast<gpu::FrontData<scalar_t>*>(S.d_fd);
@@ -1211,7 +1290,15 @@ namespace strumpack {
       tm.lap(l, TM::FWD, TM::EA);
       gpu::solve_small_fwd(n, nrhs, L.ns, dfd + L.pos, dad + L.pos);
       tm.lap(l, TM::FWD, TM::SMALL);
-      if (batch) {
+      if (inv && L.hi != L.lo)
+        gpu::device_copy_2D(dt + L.lo, n*sizeof(scalar_t), db + L.lo, n*sizeof(scalar_t),
+                            (L.hi-L.lo)*sizeof(scalar_t), nrhs, gpu::CopyDir::D2D);
+      if (batch && inv) {
+        gpu::gemm_grouped(S.h, Trans::N, Trans::N, scalar_t(1.), scalar_t(0.),
+                          B.gi.data(), B.gi.size(), B.trA, B.trT, B.trB);
+        gpu::gemm_grouped(S.h, Trans::N, Trans::N, scalar_t(-1.), scalar_t(1.),
+                          B.gf.data(), B.gf.size(), B.f21, B.rhs, B.upd);
+      } else if (batch) {
         if (!np) gpu::swap_rhs(n, nrhs, nf - L.ns, dfd + L.pos + L.ns,
                                dad + L.pos + L.ns);
         const scalar_t* const* tA = B.trA;
@@ -1227,7 +1314,11 @@ namespace strumpack {
           if (!d1) continue;
           scalar_t* A = L.f[i]->dfac_;
           DenseMW_t F11(d1, d1, A, d1), fb(d1, nrhs, db + L.f[i]->sep_begin_, n);
-          getrs_np(S.h, F11, L.f[i]->dpiv_, fb, dinfo, dwork, S.lwork);
+          if (inv) {
+            DenseMW_t ft(d1, nrhs, dt + L.f[i]->sep_begin_, n);
+            gpu::gemm(S.h, Trans::N, Trans::N, scalar_t(1.), F11, ft, scalar_t(0.), fb);
+          } else
+            getrs_np(S.h, F11, L.f[i]->dpiv_, fb, dinfo, dwork, S.lwork);
           if (d2) {
             DenseMW_t F21(d2, d1, A + d1*d1 + d1*d2, d2),
               fbu(d2, nrhs, S.bu[L.pos+i], d2);
@@ -1269,7 +1360,7 @@ namespace strumpack {
     if (tm.on) {
       std::vector<std::array<std::size_t,3>> info;
       for (auto& L : S.lv) info.push_back({L.f.size(), L.ns, L.f.size() - L.ns});
-      tm.print(info, nrhs, batch, np, S.ncalls);
+      tm.print(info, nrhs, batch, np, inv, S.ncalls);
     }
 #endif
   }
