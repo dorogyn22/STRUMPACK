@@ -855,11 +855,35 @@ namespace strumpack {
     }
 
 
+    template<typename T> void
+    swap_rhs(int N, int nrhs, unsigned int nf,
+             FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      get_sycl_queue().parallel_for
+        (sycl::nd_range<1>(sycl::range<1>(std::size_t(nf)*128),
+                           sycl::range<1>(128)),
+         [=](sycl::nd_item<1> it) {
+          FrontData<T>& F = dfd[it.get_group(0)];
+          AssembleData<T>& R = dad[it.get_group(0)];
+          for (int c=it.get_local_id(0); c<nrhs; c+=it.get_local_range(0)) {
+            T* x = R.F11 + std::size_t(c)*N;
+            for (int k=0; k<F.n1; k++) {
+              int p = F.piv[k] - 1;
+              T t = x[k];  x[k] = x[p];  x[p] = t;
+            }
+          }
+        });
+    }
+
     // explicit template instantiations
     template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);

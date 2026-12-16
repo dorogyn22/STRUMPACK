@@ -258,6 +258,9 @@ namespace strumpack {
     void device_memset(void* dptr, int value, std::size_t count) {
       get_sycl_queue().memset(dptr, value, count).wait();
     }
+    void device_memset_async(void* dptr, int value, std::size_t count) {
+      get_sycl_queue().memset(dptr, value, count);
+    }
 
     void device_copy(void* dest, const void* src,
                      std::size_t count, CopyDir) {
@@ -448,6 +451,56 @@ namespace strumpack {
     template void trsm(Handle&, Side, UpLo, Trans, Diag, const std::complex<double>,
                        DenseMatrix<std::complex<double>>&,
                        DenseMatrix<std::complex<double>>&);
+
+
+    // One oneMKL group API call for all groups. The queue is in order, so no host wait. The per group parameter arrays are host arrays and the pointer arrays are host accessible USM (PtrArray).
+    template<typename scalar_t> void
+    trsm_grouped(Handle& handle, Side side, UpLo uplo, Trans trans,
+                 Diag diag, scalar_t alpha, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, scalar_t* const* dB) {
+      if (!ng) return;
+      std::vector<oneapi::mkl::side> sd(ng, S2MKLOp(side));
+      std::vector<oneapi::mkl::uplo> ul(ng, U2MKLOp(uplo));
+      std::vector<oneapi::mkl::transpose> tr(ng, T2MKLOp(trans));
+      std::vector<oneapi::mkl::diag> dg(ng, D2MKLOp(diag));
+      std::vector<std::int64_t> m(ng), n(ng), lda(ng), ldb(ng), gs(ng);
+      std::vector<scalar_t> al(ng, alpha);
+      for (int i=0; i<ng; i++) {
+        m[i] = g[i].m;  n[i] = g[i].n;  lda[i] = g[i].lda;
+        ldb[i] = g[i].ldb;  gs[i] = g[i].cnt;
+      }
+      oneapi::mkl::blas::column_major::trsm_batch
+        (get_sycl_queue(handle), sd.data(), ul.data(), tr.data(), dg.data(),
+         m.data(), n.data(), al.data(), const_cast<const scalar_t**>(dA),
+         lda.data(), const_cast<scalar_t**>(dB), ldb.data(), ng, gs.data());
+    }
+    template<typename scalar_t> void
+    gemm_grouped(Handle& handle, Trans ta, Trans tb, scalar_t alpha,
+                 scalar_t beta, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, const scalar_t* const* dB,
+                 scalar_t* const* dC) {
+      if (!ng) return;
+      std::vector<oneapi::mkl::transpose> ota(ng, T2MKLOp(ta)), otb(ng, T2MKLOp(tb));
+      std::vector<std::int64_t> m(ng), n(ng), k(ng), lda(ng), ldb(ng), ldc(ng), gs(ng);
+      std::vector<scalar_t> al(ng, alpha), be(ng, beta);
+      for (int i=0; i<ng; i++) {
+        m[i] = g[i].m;  n[i] = g[i].n;  k[i] = g[i].k;  lda[i] = g[i].lda;
+        ldb[i] = g[i].ldb;  ldc[i] = g[i].ldc;  gs[i] = g[i].cnt;
+      }
+      oneapi::mkl::blas::column_major::gemm_batch
+        (get_sycl_queue(handle), ota.data(), otb.data(), m.data(), n.data(),
+         k.data(), al.data(), const_cast<const scalar_t**>(dA), lda.data(),
+         const_cast<const scalar_t**>(dB), ldb.data(), be.data(),
+         const_cast<scalar_t**>(dC), ldc.data(), ng, gs.data());
+    }
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, float, const BatchGrp*, int, const float* const*, float* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, float, float, const BatchGrp*, int, const float* const*, const float* const*, float* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, double, const BatchGrp*, int, const double* const*, double* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, double, double, const BatchGrp*, int, const double* const*, const double* const*, double* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, std::complex<float>, const BatchGrp*, int, const std::complex<float>* const*, std::complex<float>* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, std::complex<float>, std::complex<float>, const BatchGrp*, int, const std::complex<float>* const*, const std::complex<float>* const*, std::complex<float>* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, std::complex<double>, const BatchGrp*, int, const std::complex<double>* const*, std::complex<double>* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, std::complex<double>, std::complex<double>, const BatchGrp*, int, const std::complex<double>* const*, const std::complex<double>* const*, std::complex<double>* const*);
 
     template<typename scalar_t, typename real_t>
     int gesvdj_buffersize(Handle& handle, Jobz jobz, int m, int n) {

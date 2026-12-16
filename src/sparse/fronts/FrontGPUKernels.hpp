@@ -79,6 +79,12 @@ namespace strumpack {
     solve_small_bwd(int N, int nrhs, unsigned int nf,
                     FrontData<T>* dfd, AssembleData<T>* dad);
 
+    /** Row interchanges of the pivots dfd[i].piv (1 based) on the right
+     * hand side dad[i].F11 of nf fronts, one thread block per front. */
+    template<typename T> void
+    swap_rhs(int N, int nrhs, unsigned int nf,
+             FrontData<T>* dfd, AssembleData<T>* dad);
+
   } // end namespace gpu
 } // end namespace strumpack
 

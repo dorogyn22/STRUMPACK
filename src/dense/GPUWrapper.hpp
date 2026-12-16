@@ -201,10 +201,16 @@ namespace strumpack {
     std::size_t available_memory();
 
     void device_memset(void* dptr, int value, std::size_t count);
+    // as device_memset, ordered on the default stream, no host wait
+    void device_memset_async(void* dptr, int value, std::size_t count);
 
     template<typename T>
     void memset(void* dptr, int value, std::size_t count) {
       device_memset(dptr, value, sizeof(T)*count);
+    }
+    template<typename T>
+    void memset_async(void* dptr, int value, std::size_t count) {
+      device_memset_async(dptr, value, sizeof(T)*count);
     }
 
     enum class CopyDir { H2H, H2D, D2H, D2D, DEF };
@@ -420,6 +426,56 @@ namespace strumpack {
       return m;
 #endif
     }
+
+    /** Environment variable STRUMPACK_GPU_SOLVE_TIMING (read once). 1:
+     * the device solve prints a table of device-synchronised phase times
+     * per level to stderr after every solve. This serialises the phases. */
+    inline bool solve_timing() {
+      static const bool t = std::getenv("STRUMPACK_GPU_SOLVE_TIMING") &&
+        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE_TIMING")) != 0;
+      return t;
+    }
+
+    /** Environment variable STRUMPACK_GPU_SOLVE_BATCH (read once). 1: the
+     * large fronts of a level go through grouped vendor batched calls
+     * (trsm, gemm) and a pivot kernel, and host waits not needed on the
+     * ordered default stream are dropped. */
+    inline bool solve_batch() {
+      static const bool b = std::getenv("STRUMPACK_GPU_SOLVE_BATCH") &&
+        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE_BATCH")) != 0;
+      return b;
+    }
+
+    /** One group of cnt problems of equal shape for the grouped batched
+     * wrappers. For trsm only m, n, lda, ldb are used. For gemm,
+     * C(m,n) = alpha A(m,k) B(k,n) + beta C. */
+    struct BatchGrp {
+      std::int64_t m, n, k, lda, ldb, ldc, cnt;
+    };
+
+    /** Array of pointers read by the batched vendor calls: device
+     * memory for cuBLAS, host-accessible USM for oneMKL group API. */
+#if defined(STRUMPACK_USE_SYCL)
+    template<typename T> using PtrArray = HostMemory<T>;
+#else
+    template<typename T> using PtrArray = DeviceMemory<T>;
+#endif
+
+    /** B_i = alpha inv(A_i) B_i for all problems of ng groups, the
+     * pointers of group g follow those of group g-1 in dA and dB. One
+     * cublas<t>trsmBatched call per group, one oneMKL trsm_batch call
+     * for all groups. */
+    template<typename scalar_t> void
+    trsm_grouped(Handle& handle, Side side, UpLo uplo, Trans trans,
+                 Diag diag, scalar_t alpha, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, scalar_t* const* dB);
+
+    /** C_i = alpha A_i B_i + beta C_i, grouped as trsm_grouped. */
+    template<typename scalar_t> void
+    gemm_grouped(Handle& handle, Trans ta, Trans tb, scalar_t alpha,
+                 scalar_t beta, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, const scalar_t* const* dB,
+                 scalar_t* const* dC);
 
     template<typename scalar_t> std::int64_t
     getrf_buffersize(Handle& handle, int n);

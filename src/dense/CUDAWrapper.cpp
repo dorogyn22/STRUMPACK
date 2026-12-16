@@ -346,6 +346,9 @@ namespace strumpack {
     void device_memset(void* dptr, int value, std::size_t count) {
       gpu_check(cudaMemset(dptr, value, count));
     }
+    void device_memset_async(void* dptr, int value, std::size_t count) {
+      gpu_check(cudaMemsetAsync(dptr, value, count, 0));
+    }
 
     void device_copy(void* dest, const void* src,
                      std::size_t count, CopyDir dir) {
@@ -783,6 +786,124 @@ namespace strumpack {
     template void trsm(Handle&, Side, UpLo, Trans, Diag, const std::complex<double>,
                        DenseMatrix<std::complex<double>>&,
                        DenseMatrix<std::complex<double>>&);
+
+    static void trsm_bat(cublasHandle_t h, cublasSideMode_t sd, cublasFillMode_t ul,
+                         cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                         const float* alpha, const float* const* A, int lda,
+                         float* const* B, int ldb, int cnt) {
+      gpu_check(cublasStrsmBatched
+                (h, sd, ul, tr, dg, m, n, reinterpret_cast<const float*>(alpha),
+                 reinterpret_cast<const float* const*>(A), lda,
+                 reinterpret_cast<float* const*>(B), ldb, cnt));
+    }
+    static void gemm_bat(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                         int m, int n, int k, const float* alpha,
+                         const float* const* A, int lda, const float* const* B, int ldb,
+                         const float* beta, float* const* C, int ldc, int cnt) {
+      gpu_check(cublasSgemmBatched
+                (h, ta, tb, m, n, k, reinterpret_cast<const float*>(alpha),
+                 reinterpret_cast<const float* const*>(A), lda,
+                 reinterpret_cast<const float* const*>(B), ldb,
+                 reinterpret_cast<const float*>(beta),
+                 reinterpret_cast<float* const*>(C), ldc, cnt));
+    }
+    static void trsm_bat(cublasHandle_t h, cublasSideMode_t sd, cublasFillMode_t ul,
+                         cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                         const double* alpha, const double* const* A, int lda,
+                         double* const* B, int ldb, int cnt) {
+      gpu_check(cublasDtrsmBatched
+                (h, sd, ul, tr, dg, m, n, reinterpret_cast<const double*>(alpha),
+                 reinterpret_cast<const double* const*>(A), lda,
+                 reinterpret_cast<double* const*>(B), ldb, cnt));
+    }
+    static void gemm_bat(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                         int m, int n, int k, const double* alpha,
+                         const double* const* A, int lda, const double* const* B, int ldb,
+                         const double* beta, double* const* C, int ldc, int cnt) {
+      gpu_check(cublasDgemmBatched
+                (h, ta, tb, m, n, k, reinterpret_cast<const double*>(alpha),
+                 reinterpret_cast<const double* const*>(A), lda,
+                 reinterpret_cast<const double* const*>(B), ldb,
+                 reinterpret_cast<const double*>(beta),
+                 reinterpret_cast<double* const*>(C), ldc, cnt));
+    }
+    static void trsm_bat(cublasHandle_t h, cublasSideMode_t sd, cublasFillMode_t ul,
+                         cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                         const std::complex<float>* alpha, const std::complex<float>* const* A, int lda,
+                         std::complex<float>* const* B, int ldb, int cnt) {
+      gpu_check(cublasCtrsmBatched
+                (h, sd, ul, tr, dg, m, n, reinterpret_cast<const cuComplex*>(alpha),
+                 reinterpret_cast<const cuComplex* const*>(A), lda,
+                 reinterpret_cast<cuComplex* const*>(B), ldb, cnt));
+    }
+    static void gemm_bat(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                         int m, int n, int k, const std::complex<float>* alpha,
+                         const std::complex<float>* const* A, int lda, const std::complex<float>* const* B, int ldb,
+                         const std::complex<float>* beta, std::complex<float>* const* C, int ldc, int cnt) {
+      gpu_check(cublasCgemmBatched
+                (h, ta, tb, m, n, k, reinterpret_cast<const cuComplex*>(alpha),
+                 reinterpret_cast<const cuComplex* const*>(A), lda,
+                 reinterpret_cast<const cuComplex* const*>(B), ldb,
+                 reinterpret_cast<const cuComplex*>(beta),
+                 reinterpret_cast<cuComplex* const*>(C), ldc, cnt));
+    }
+    static void trsm_bat(cublasHandle_t h, cublasSideMode_t sd, cublasFillMode_t ul,
+                         cublasOperation_t tr, cublasDiagType_t dg, int m, int n,
+                         const std::complex<double>* alpha, const std::complex<double>* const* A, int lda,
+                         std::complex<double>* const* B, int ldb, int cnt) {
+      gpu_check(cublasZtrsmBatched
+                (h, sd, ul, tr, dg, m, n, reinterpret_cast<const cuDoubleComplex*>(alpha),
+                 reinterpret_cast<const cuDoubleComplex* const*>(A), lda,
+                 reinterpret_cast<cuDoubleComplex* const*>(B), ldb, cnt));
+    }
+    static void gemm_bat(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb,
+                         int m, int n, int k, const std::complex<double>* alpha,
+                         const std::complex<double>* const* A, int lda, const std::complex<double>* const* B, int ldb,
+                         const std::complex<double>* beta, std::complex<double>* const* C, int ldc, int cnt) {
+      gpu_check(cublasZgemmBatched
+                (h, ta, tb, m, n, k, reinterpret_cast<const cuDoubleComplex*>(alpha),
+                 reinterpret_cast<const cuDoubleComplex* const*>(A), lda,
+                 reinterpret_cast<const cuDoubleComplex* const*>(B), ldb,
+                 reinterpret_cast<const cuDoubleComplex*>(beta),
+                 reinterpret_cast<cuDoubleComplex* const*>(C), ldc, cnt));
+    }
+
+    // Batched calls of equal shape groups on the default stream of the handle. alpha and beta are host scalars (cuBLAS default pointer mode).
+    template<typename scalar_t> void
+    trsm_grouped(Handle& handle, Side side, UpLo uplo, Trans trans,
+                 Diag diag, scalar_t alpha, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, scalar_t* const* dB) {
+      std::size_t o = 0;
+      for (int i=0; i<ng; i++) {
+        trsm_bat(get_cublas_handle(handle), S2cuOp(side), U2cuOp(uplo),
+                 T2cuOp(trans), D2cuOp(diag), int(g[i].m), int(g[i].n),
+                 &alpha, dA+o, int(g[i].lda), dB+o, int(g[i].ldb),
+                 int(g[i].cnt));
+        o += g[i].cnt;
+      }
+    }
+    template<typename scalar_t> void
+    gemm_grouped(Handle& handle, Trans ta, Trans tb, scalar_t alpha,
+                 scalar_t beta, const BatchGrp* g, int ng,
+                 const scalar_t* const* dA, const scalar_t* const* dB,
+                 scalar_t* const* dC) {
+      std::size_t o = 0;
+      for (int i=0; i<ng; i++) {
+        gemm_bat(get_cublas_handle(handle), T2cuOp(ta), T2cuOp(tb),
+                 int(g[i].m), int(g[i].n), int(g[i].k), &alpha, dA+o,
+                 int(g[i].lda), dB+o, int(g[i].ldb), &beta, dC+o,
+                 int(g[i].ldc), int(g[i].cnt));
+        o += g[i].cnt;
+      }
+    }
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, float, const BatchGrp*, int, const float* const*, float* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, float, float, const BatchGrp*, int, const float* const*, const float* const*, float* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, double, const BatchGrp*, int, const double* const*, double* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, double, double, const BatchGrp*, int, const double* const*, const double* const*, double* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, std::complex<float>, const BatchGrp*, int, const std::complex<float>* const*, std::complex<float>* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, std::complex<float>, std::complex<float>, const BatchGrp*, int, const std::complex<float>* const*, const std::complex<float>* const*, std::complex<float>* const*);
+    template void trsm_grouped(Handle&, Side, UpLo, Trans, Diag, std::complex<double>, const BatchGrp*, int, const std::complex<double>* const*, std::complex<double>* const*);
+    template void gemm_grouped(Handle&, Trans, Trans, std::complex<double>, std::complex<double>, const BatchGrp*, int, const std::complex<double>* const*, const std::complex<double>* const*, std::complex<double>* const*);
 
     void gesvdj_info_create(gesvdjInfo_t *info) {
       gpu_check(cusolverDnCreateGesvdjInfo(info));

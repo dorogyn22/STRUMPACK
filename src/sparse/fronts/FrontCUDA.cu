@@ -706,11 +706,39 @@ namespace strumpack {
     }
 
 
+    template<typename T> __global__ void
+    swap_rhs_kernel(int N, FrontData<T>* dfd, AssembleData<T>* dad, int nrhs) {
+      FrontData<T>& F = dfd[blockIdx.x];
+      AssembleData<T>& R = dad[blockIdx.x];
+      for (int c=threadIdx.x; c<nrhs; c+=blockDim.x) {
+        T* x = R.F11 + std::size_t(c)*N;
+        for (int k=0; k<F.n1; k++) {
+          int p = F.piv[k] - 1;
+          T t = x[k];  x[k] = x[p];  x[p] = t;
+        }
+      }
+    }
+
+    template<typename T> void
+    swap_rhs(int N, int nrhs, unsigned int nf,
+             FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      using T_ = typename cuda_type<T>::value_type;
+      swap_rhs_kernel<T_><<<nf, 128>>>
+        (N, reinterpret_cast<FrontData<T_>*>(dfd),
+         reinterpret_cast<AssembleData<T_>*>(dad), nrhs);
+      gpu_check(cudaPeekAtLastError());
+    }
+
     // explicit template instantiations
     template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
     template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void swap_rhs(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
     template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
