@@ -257,14 +257,15 @@ namespace strumpack {
         if (j == k && i == k) {
           p = k;
           Mmax = cabs[k];
-          for (int l=k+1; l<n; l++) {
+          // a null pivot array selects no row pivoting
+          for (int l=k+1; piv && l<n; l++) {
             auto tmp = cabs[l];
             if (tmp > Mmax) {
               Mmax = tmp;
               p = l;
             }
           }
-          piv[k] = p + 1;
+          if (piv) piv[k] = p + 1;
         }
         __syncthreads();
         if (Mmax == T(0.)) {
@@ -392,7 +393,7 @@ namespace strumpack {
       if (j == 0)
         P[i] = i;
       __syncthreads();
-      if (i == 0 && j == 0)
+      if (i == 0 && j == 0 && piv)
         for (int k=0; k<n; k++) {
           auto p = piv[k]-1;
           auto tmp = P[k];

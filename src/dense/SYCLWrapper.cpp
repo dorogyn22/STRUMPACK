@@ -323,8 +323,11 @@ namespace strumpack {
 
     template<typename scalar_t> std::int64_t
     getrf_buffersize(Handle& h, int n) {
-      return oneapi::mkl::lapack::getrf_scratchpad_size<scalar_t>
-        (get_sycl_queue(h), n, n, n)
+      return std::max
+        (oneapi::mkl::lapack::getrf_scratchpad_size<scalar_t>
+         (get_sycl_queue(h), n, n, n),
+         oneapi::mkl::lapack::getrfnp_scratchpad_size<scalar_t>
+         (get_sycl_queue(h), n, n, n))
         // add some extra space to convert pivot data int/int64_t
         + scalars_for_int64<scalar_t>(n);
     }
@@ -341,14 +344,21 @@ namespace strumpack {
       auto np = scalars_for_int64<scalar_t>(A.rows());
       auto dpiv64 = reinterpret_cast<std::int64_t*>(work);
       try {
-        oneapi::mkl::lapack::getrf
-          (get_sycl_queue(h), A.rows(), A.cols(), A.data(), A.ld(),
-           dpiv64, work+np, lwork-np);
+        // a null pivot array selects LU without row pivoting
+        if (dpiv)
+          oneapi::mkl::lapack::getrf
+            (get_sycl_queue(h), A.rows(), A.cols(), A.data(), A.ld(),
+             dpiv64, work+np, lwork-np);
+        else
+          oneapi::mkl::lapack::getrfnp
+            (get_sycl_queue(h), A.rows(), A.cols(), A.data(), A.ld(),
+             work+np, lwork-np);
         memset<int>(dinfo, 0, 1);
       } catch (oneapi::mkl::lapack::exception e) {
         std::cerr << "Exception in oneapi::mkl::lapack::getrf, info = "
                   << e.info() << std::endl;
       }
+      if (!dpiv) return;
       get_sycl_queue(h).parallel_for
         (sycl::range<1>(A.rows()), [=](sycl::id<1> i) {
           dpiv[i[0]] = dpiv64[i[0]];

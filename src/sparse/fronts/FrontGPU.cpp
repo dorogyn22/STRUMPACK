@@ -27,6 +27,10 @@
  *
  */
 #include <array>
+#include <limits>
+#include <cmath>
+#include <algorithm>
+#include <iostream>
 
 #include "FrontGPU.hpp"
 #include "FrontGPUKernels.hpp"
@@ -344,6 +348,43 @@ namespace strumpack {
     gpu::assemble(N, hasmbl, dasmbl);
   }
 
+  // A12 = inv(A11) A12 from the factors of A11. Without pivoting (null piv) this is two triangular solves, since the vendor getrs is not documented to accept a null pivot array.
+  template<typename scalar_t> static void
+  getrs_np(gpu::Handle& h, DenseMatrix<scalar_t>& F11, const int* piv,
+           DenseMatrix<scalar_t>& F12, int* dinfo,
+           scalar_t* work=nullptr, std::int64_t lwork=0) {
+    if (!gpu::nopiv()) {
+      gpu::getrs(h, Trans::N, F11, piv, F12, dinfo, work, lwork);
+      return;
+    }
+    gpu::trsm(h, Side::L, UpLo::L, Trans::N, Diag::U, scalar_t(1.), F11, F12);
+    gpu::trsm(h, Side::L, UpLo::U, Trans::N, Diag::N, scalar_t(1.), F11, F12);
+  }
+
+  // No pivoting mode, on the host copy of a factored front. Sets identity pivots so every solve and node_inertia read a consistent array. Returns false and warns if a pivot is not finite or smaller than eps times the largest pivot of the front.
+  template<typename scalar_t> static bool
+  nopiv_check(const DenseMatrix<scalar_t>& F11, int* piv, std::size_t id) {
+    using real_t = typename RealType<scalar_t>::value_type;
+    const std::size_t n = F11.rows();
+    for (std::size_t i=0; i<n; i++) piv[i] = int(i+1);
+    real_t dmax = 0;
+    for (std::size_t i=0; i<n; i++)
+      dmax = std::max(dmax, std::abs(F11(i,i)));
+    const real_t tiny = std::numeric_limits<real_t>::epsilon() * dmax;
+    bool ok = true;
+    for (std::size_t i=0; i<n; i++) {
+      const real_t d = std::abs(F11(i,i));
+      if (!(d > tiny)) {
+        std::cerr << "STRUMPACK_NOPIV: front sep_begin "
+                  << id << " pivot " << i << " of " << n
+                  << " has |U_ii| = " << d << ", largest in front " << dmax
+                  << std::endl;
+        ok = false;
+      }
+    }
+    return ok;
+  }
+
   template<typename scalar_t, typename integer_t> void
   FrontGPU<scalar_t,integer_t>::factor_small_fronts
   (LInfo_t& L, gpu::FrontData<scalar_t>* fdata, int* dinfo,
@@ -355,7 +396,8 @@ namespace strumpack {
       const auto dsep = f.dim_sep();
       gpu::FrontData<scalar_t>
         t(dsep, f.dim_upd(), f.F11_.data(), f.F12_.data(),
-          f.F21_.data(), f.F22_.data(), f.piv_);
+          f.F21_.data(), f.F22_.data(),
+          gpu::nopiv() ? nullptr : f.piv_);
       if (dsep <= 8)       fdata[n8++] = t;
       else if (dsep <= 16) fdata[n16++] = t;
       else if (dsep <= 24) fdata[n24++] = t;
@@ -421,7 +463,8 @@ namespace strumpack {
       gpu::DeviceMemory<int> dpiv(dsep+1); // and ierr
       DenseMW_t dF11(dsep, dsep, dm11, dsep);
       gpu::copy_host_to_device(dF11, F11_);
-      gpu::getrf(h, dF11, dm11 + dsep*dsep, lwork, dpiv, dpiv+dsep);
+      gpu::getrf(h, dF11, dm11 + dsep*dsep, lwork,
+                 gpu::nopiv() ? nullptr : dpiv.as<int>(), dpiv+dsep);
       if (opts.replace_tiny_pivots())
         gpu::replace_pivots
           (F11_.rows(), dF11.data(), opts.pivot_threshold());
@@ -432,11 +475,13 @@ namespace strumpack {
       piv_ = pivot_mem_.data();
       gpu::copy_device_to_host(piv_, dpiv.as<int>(), dsep);
       gpu::copy_device_to_host(F11_, dF11);
+      if (gpu::nopiv() && !nopiv_check(F11_, piv_, this->sep_begin_))
+        err_code = ReturnCode::ZERO_PIVOT;
       if (dupd) {
         gpu::DeviceMemory<scalar_t> dm12(dsep*dupd);
         DenseMW_t dF12(dsep, dupd, dm12, dsep);
         gpu::copy_host_to_device(dF12, F12_);
-        gpu::getrs(h, Trans::N, dF11, dpiv, dF12, dpiv+dsep);
+        getrs_np(h, dF11, dpiv, dF12, dpiv+dsep);
         gpu::copy_device_to_host(F12_, dF12);
         dm11.release();
         gpu::DeviceMemory<scalar_t> dm2122((dsep+dupd)*dupd);
@@ -621,14 +666,15 @@ namespace strumpack {
                   auto& f = *(L.f[n]);
                   gpu::getrf
                     (handles[s], f.F11_, L.dev_getrf_work + s * L.getrf_work_size,
-                     L.getrf_work_size, f.piv_, L.dev_getrf_err + n);
+                     L.getrf_work_size, gpu::nopiv() ? nullptr : f.piv_,
+                     L.dev_getrf_err + n);
                   if (opts.replace_tiny_pivots())
                     gpu::replace_pivots
                       (f.dim_sep(), f.F11_.data(),
                        opts.pivot_threshold(), &streams[s]);
                   if (f.dim_upd()) {
-                    gpu::getrs
-                      (handles[s], Trans::N, f.F11_, f.piv_,
+                    getrs_np
+                      (handles[s], f.F11_, f.piv_,
                        f.F12_, L.dev_getrf_err + n,
                        L.dev_getrf_work + s * L.getrf_work_size,
                        L.getrf_work_size);
@@ -658,6 +704,10 @@ namespace strumpack {
           (L.f[0]->pivot_mem_.data(), L.f[0]->piv_, L.piv_size);
         L.set_factor_pointers(L.f[0]->host_factors_.get());
         L.set_pivot_pointers(L.f[0]->pivot_mem_.data());
+        if (gpu::nopiv())
+          for (auto F : L.f)
+            if (!nopiv_check(F->F11_, F->piv_, F->sep_begin_))
+              err_code = ReturnCode::ZERO_PIVOT;
 
         std::vector<int> getrf_infos(L.f.size());
         gpu::copy_device_to_host

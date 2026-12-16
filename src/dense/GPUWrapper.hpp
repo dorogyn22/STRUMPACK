@@ -30,6 +30,7 @@
 #define STRUMPACK_GPU_WRAPPER_HPP
 
 #include <memory>
+#include <cstdlib>
 #include "DenseMatrix.hpp"
 #if defined(STRUMPACK_USE_GPU)
 #include "sparse/fronts/FrontGPUStructs.hpp"
@@ -397,6 +398,13 @@ namespace strumpack {
                      sizeof(real_t), size, CopyDir::D2D);
     }
 
+
+    /** LU without row pivoting on the GPU (null pivot arrays) when
+     * the environment variable STRUMPACK_NOPIV is set. */
+    inline bool nopiv() {
+      static const bool np = std::getenv("STRUMPACK_NOPIV") != nullptr;
+      return np;
+    }
 
     template<typename scalar_t> std::int64_t
     getrf_buffersize(Handle& handle, int n);
