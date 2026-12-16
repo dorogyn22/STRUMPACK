@@ -734,7 +734,7 @@ namespace strumpack {
     using real_t = typename RealType<scalar_t>::value_type;
     for (std::size_t i=0; i<F11_.rows(); i++) {
       if (piv_[i] != int(i+1)) return ReturnCode::INACCURATE_INERTIA;
-      auto absFii = std::abs(F11_(i, i));
+      auto absFii = std::real(F11_(i, i));
       if (absFii > real_t(0.)) pos++;
       else if (absFii < real_t(0.)) neg++;
       else if (absFii == real_t(0.)) zero++;
