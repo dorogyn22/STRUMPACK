@@ -406,6 +406,21 @@ namespace strumpack {
       return np;
     }
 
+    /** Environment variable STRUMPACK_GPU_SOLVE (read once). 0 or unset:
+     * off. 1: the serial multifrontal solve runs on the GPU from factors
+     * kept on the device, the host copy of the factors is kept as well.
+     * 2: as 1 and the host copy of the factors is skipped (serial
+     * solver only). Not available with HIP. */
+    inline int solve_mode() {
+#if defined(STRUMPACK_USE_HIP)
+      return 0;
+#else
+      static const int m = std::getenv("STRUMPACK_GPU_SOLVE") ?
+        std::atoi(std::getenv("STRUMPACK_GPU_SOLVE")) : 0;
+      return m;
+#endif
+    }
+
     template<typename scalar_t> std::int64_t
     getrf_buffersize(Handle& handle, int n);
 

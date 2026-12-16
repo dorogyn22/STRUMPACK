@@ -702,8 +702,7 @@ namespace strumpack {
       unsigned int nb = (du + nt - 1) / nt, nbf = (nf + ops - 1) / ops;
       sycl::range<3> block(1, ops, nt);
       for (unsigned int f=0; f<nbf; f+=MAX_BLOCKS_Z) {
-        std::cout << "TODO fix" << std::endl;
-        sycl::range<3> grid(nb, std::min(nbf - f, MAX_BLOCKS_Z), 1);
+        sycl::range<3> grid(1, std::min(nbf - f, MAX_BLOCKS_Z), nb);
         /*
           DPCT1049:24: The work-group size passed to the SYCL kernel may exceed
           the limit. To get the device limit, query
@@ -777,8 +776,7 @@ namespace strumpack {
       unsigned int nb = (du + nt - 1) / nt, nbf = (nf + ops - 1) / ops;
       sycl::range<3> block(1, ops, nt);
       for (unsigned int f=0; f<nbf; f+=MAX_BLOCKS_Z) {
-        std::cout << "TODO fix" << std::endl;
-        sycl::range<3> grid(nb, std::min(nbf - f, MAX_BLOCKS_Z), 1);
+        sycl::range<3> grid(1, std::min(nbf - f, MAX_BLOCKS_Z), nb);
         /*
           DPCT1049:26: The work-group size passed to the SYCL kernel may exceed
           the limit. To get the device limit, query
@@ -793,7 +791,80 @@ namespace strumpack {
     }
 
 
+    /**
+     * Solves with the factors of small fronts, same algorithm as the
+     * CUDA kernels in FrontCUDA.cu. One work-group per front.
+     */
+    template<typename T> void
+    solve_small_fwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      get_sycl_queue().parallel_for
+        (sycl::nd_range<1>(sycl::range<1>(std::size_t(nf)*128),
+                           sycl::range<1>(128)),
+         [=](sycl::nd_item<1> it) {
+          FrontData<T>& F = dfd[it.get_group(0)];
+          AssembleData<T>& R = dad[it.get_group(0)];
+          const int n = F.n1, m = F.n2, nt = it.get_local_range(0);
+          for (int c=it.get_local_id(0); c<nrhs; c+=nt) {
+            T* x = R.F11 + std::size_t(c)*N;
+            if (F.piv)
+              for (int k=0; k<n; k++) {
+                int p = F.piv[k] - 1;
+                T t = x[k];  x[k] = x[p];  x[p] = t;
+              }
+            for (int k=0; k<n; k++)
+              for (int i=k+1; i<n; i++)
+                x[i] -= F.F11[i+k*n] * x[k];
+            for (int k=n-1; k>=0; k--) {
+              x[k] /= F.F11[k+k*n];
+              for (int i=0; i<k; i++)
+                x[i] -= F.F11[i+k*n] * x[k];
+            }
+          }
+          it.barrier();
+          for (int t=it.get_local_id(0); t<m*nrhs; t+=nt) {
+            int r = t % m, c = t / m;
+            T s(0.);
+            for (int k=0; k<n; k++)
+              s += F.F21[r+k*m] * R.F11[k+std::size_t(c)*N];
+            R.F21[r+c*m] -= s;
+          }
+        });
+    }
+
+    template<typename T> void
+    solve_small_bwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      get_sycl_queue().parallel_for
+        (sycl::nd_range<1>(sycl::range<1>(std::size_t(nf)*128),
+                           sycl::range<1>(128)),
+         [=](sycl::nd_item<1> it) {
+          FrontData<T>& F = dfd[it.get_group(0)];
+          AssembleData<T>& R = dad[it.get_group(0)];
+          const int n = F.n1, m = F.n2, nt = it.get_local_range(0);
+          for (int t=it.get_local_id(0); t<n*nrhs; t+=nt) {
+            int r = t % n, c = t / n;
+            T s(0.);
+            for (int k=0; k<m; k++)
+              s += F.F12[r+k*n] * R.F21[k+c*m];
+            R.F11[r+std::size_t(c)*N] -= s;
+          }
+        });
+    }
+
+
     // explicit template instantiations
+    template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+
     template void assemble(unsigned int, AssembleData<float>*, AssembleData<float>*);
     template void assemble(unsigned int, AssembleData<double>*, AssembleData<double>*);
     template void assemble(unsigned int, AssembleData<std::complex<float>>*, AssembleData<std::complex<float>>*);

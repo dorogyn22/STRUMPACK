@@ -31,6 +31,8 @@
 #include <cmath>
 #include <algorithm>
 #include <iostream>
+#include <numeric>
+#include <unordered_map>
 
 #include "FrontGPU.hpp"
 #include "FrontGPUKernels.hpp"
@@ -173,6 +175,16 @@ namespace strumpack {
       }
     }
 
+    // factors and pivots kept on the device for the device solve
+    void set_device_pointers(scalar_t* factors, int* pmem) {
+      for (auto F : f) {
+        const std::size_t dsep = F->dim_sep();
+        const std::size_t dupd = F->dim_upd();
+        F->dfac_ = factors;  factors += dsep*(dsep + 2*dupd);
+        F->dpiv_ = pmem;     if (pmem) pmem += dsep;
+      }
+    }
+
     void set_pivot_pointers(int* pmem) {
       for (auto F : f) {
         F->piv_ = pmem;
@@ -217,6 +229,132 @@ namespace strumpack {
     std::int64_t getrf_work_size = 0;
     gpu::FrontData<scalar_t> *f8 = nullptr, *f16 = nullptr,
       *f24 = nullptr, *f32 = nullptr;
+  };
+
+
+  /**
+   * Data for the device solve (STRUMPACK_GPU_SOLVE), the same scheme as
+   * FrontMAGMA::gpu_solve. Tree part: fronts per level (small ones
+   * first), index arrays child to parent. Right hand side part, for
+   * one number of columns: AssembleData with the pointers of the
+   * right hand side (F11) and of the update (F21) of every front.
+   */
+  template<typename scalar_t,typename integer_t>
+  struct FrontGPU<scalar_t,integer_t>::SolveData {
+    struct Lvl {
+      std::vector<const FG_t*> f;     // fronts of this level, small first
+      std::size_t ns = 0;             // [.] number of small fronts
+      std::size_t upd = 0;            // [.] sum of dim_upd of the level
+      std::size_t pos = 0;            // [.] index of the first front in the list of all fronts
+    };
+    static constexpr std::size_t nsmall = 32;   // [.] fronts with dim_sep up to this use the batched kernels
+
+    std::vector<Lvl> lv;
+    std::unordered_map<const F_t*, std::size_t> pos;  // front to index in the list of all fronts
+    std::size_t Ntot = 0;
+    std::vector<std::size_t> Ioff;                // [.] offset of the index array of every front in d_I
+    gpu::Handle h;
+    gpu::DeviceMemory<std::size_t> d_I;
+    gpu::DeviceMemory<gpu::FrontData<scalar_t>> d_fd;
+    gpu::DeviceMemory<int> d_info;
+    int nrhs = 0;                                 // [.] columns of the current right hand side set up
+    std::vector<scalar_t*> bu;                    // update pointer of every front
+    std::vector<gpu::AssembleData<scalar_t>> h_ad;
+    gpu::DeviceMemory<gpu::AssembleData<scalar_t>> d_ad;
+    gpu::DeviceMemory<scalar_t> d_b, d_bu[2], d_work;
+    std::int64_t lwork = 0;                       // [.] scalars of getrs scratch
+
+    SolveData(const FG_t* root) : d_info(1) {
+      const int lvls = root->levels();
+      std::vector<std::vector<const F_t*>> fp(lvls);
+      root->get_level_fronts_gpu(fp);
+      lv.resize(lvls);
+      std::size_t Isz = 0;
+      for (int l=0; l<lvls; l++) {
+        auto& L = lv[l];
+        for (auto F : fp[l]) L.f.push_back(dynamic_cast<const FG_t*>(F));
+        L.ns = std::stable_partition
+          (L.f.begin(), L.f.end(), [](const FG_t* a) {
+            return a->dim_sep() <= nsmall; }) - L.f.begin();
+        L.pos = Ntot;
+        for (auto F : L.f) {
+          pos[F] = Ntot++;
+          L.upd += F->dim_upd();
+          Ioff.push_back(Isz);
+          if (F->lchild_) Isz += F->lchild_->dim_upd();
+          if (F->rchild_) Isz += F->rchild_->dim_upd();
+        }
+      }
+      std::vector<std::size_t> hI(Isz);
+      std::vector<gpu::FrontData<scalar_t>> fd(Ntot);
+      for (auto& L : lv)
+        for (std::size_t i=0; i<L.f.size(); i++) {
+          auto F = L.f[i];
+          auto I = hI.data() + Ioff[L.pos+i];
+          if (F->lchild_) {
+            F->lchild_->upd_to_parent(F, I);
+            I += F->lchild_->dim_upd();
+          }
+          if (F->rchild_) F->rchild_->upd_to_parent(F, I);
+          if (i < L.ns) {
+            const std::size_t d1 = F->dim_sep(), d2 = F->dim_upd();
+            fd[L.pos+i] = gpu::FrontData<scalar_t>
+              (d1, d2, F->dfac_, F->dfac_ + d1*d1, F->dfac_ + d1*d1 + d1*d2,
+               nullptr, F->dpiv_);
+          }
+        }
+      d_I = gpu::DeviceMemory<std::size_t>(Isz);
+      gpu::copy_host_to_device(static_cast<std::size_t*>(d_I), hI.data(), Isz);
+      d_fd = gpu::DeviceMemory<gpu::FrontData<scalar_t>>(Ntot);
+      gpu::copy_host_to_device
+        (static_cast<gpu::FrontData<scalar_t>*>(d_fd), fd.data(), Ntot);
+    }
+
+    void set_rhs(std::size_t n, int nc) {
+      nrhs = nc;
+      std::size_t bu_size[2] = {0, 0};
+      lwork = 0;
+      for (std::size_t l=0; l<lv.size(); l++) {
+        bu_size[l%2] = std::max(bu_size[l%2], lv[l].upd * nrhs);
+        for (std::size_t i=lv[l].ns; i<lv[l].f.size(); i++) {
+          const int d1 = lv[l].f[i]->dim_sep();
+          lwork = std::max(lwork, gpu::getrs_buffersize<scalar_t>
+                           (h, Trans::N, d1, nrhs, d1, n));
+        }
+      }
+      d_b = gpu::DeviceMemory<scalar_t>(n * nrhs);
+      d_bu[0] = gpu::DeviceMemory<scalar_t>(bu_size[0]);
+      d_bu[1] = gpu::DeviceMemory<scalar_t>(bu_size[1]);
+      d_work = gpu::DeviceMemory<scalar_t>(lwork);
+      bu.assign(Ntot, nullptr);
+      h_ad.clear();
+      h_ad.reserve(Ntot);
+      for (std::size_t l=0; l<lv.size(); l++) {
+        scalar_t* p = d_bu[l%2];
+        for (auto F : lv[l].f) {
+          bu[h_ad.size()] = p;
+          h_ad.emplace_back(F->dim_sep(), F->dim_upd(),
+                            static_cast<scalar_t*>(d_b) + F->sep_begin_, p);
+          p += std::size_t(F->dim_upd()) * nrhs;
+        }
+      }
+      for (auto& L : lv)
+        for (std::size_t i=0; i<L.f.size(); i++) {
+          auto F = L.f[i];
+          auto dI = static_cast<std::size_t*>(d_I) + Ioff[L.pos+i];
+          if (F->lchild_) {
+            h_ad[L.pos+i].set_ext_add_left
+              (F->lchild_->dim_upd(), bu[pos.at(F->lchild_.get())], dI);
+            dI += F->lchild_->dim_upd();
+          }
+          if (F->rchild_)
+            h_ad[L.pos+i].set_ext_add_right
+              (F->rchild_->dim_upd(), bu[pos.at(F->rchild_.get())], dI);
+        }
+      d_ad = gpu::DeviceMemory<gpu::AssembleData<scalar_t>>(Ntot);
+      gpu::copy_host_to_device
+        (static_cast<gpu::AssembleData<scalar_t>*>(d_ad), h_ad.data(), Ntot);
+    }
   };
 
 
@@ -532,8 +670,24 @@ namespace strumpack {
         ldata[l] = LInfo_t(fp[l], handles[0], max_streams, &A);
     }
 
+    // device solve, only for the whole tree (serial solver)
+    const int gmode = (etree_level == 0) ? gpu::solve_mode() : 0;
+    const bool host_copy = (gmode != 2);
+    dev_fac_.release();
+    dev_piv_.release();
+    sd_.reset();
+    std::size_t kept_fac = 0, kept_piv = 0;   // [.] scalars and pivots kept on the device
+    if (gmode)
+      for (auto& L : ldata) {
+        kept_fac += L.factor_size;
+        kept_piv += L.piv_size;
+      }
     auto peak_dmem = peak_device_memory(ldata);
-    if (peak_dmem >= 0.9 * gpu::available_memory()) {
+    if (peak_dmem + sizeof(scalar_t)*kept_fac + sizeof(int)*kept_piv
+        >= 0.9 * gpu::available_memory()) {
+      if (gmode)
+        std::cerr << "STRUMPACK_GPU_SOLVE: factors do not fit in GPU memory,"
+          " the solve runs on the host" << std::endl;
       if (opts.verbose())
         std::cout << "# Factorization does not fit in GPU memory, "
           "splitting in smaller traversals." << std::endl;
@@ -563,6 +717,11 @@ namespace strumpack {
       peak_hea_mem = std::max(peak_hea_mem, ldata[l].ea_bytes);
     gpu::HostMemory<char> hea_mem(peak_hea_mem);
     gpu::DeviceMemory<char> all_dmem(peak_dmem);
+    if (gmode) {
+      dev_fac_ = gpu::DeviceMemory<scalar_t>(kept_fac);
+      dev_piv_ = gpu::DeviceMemory<int>(gpu::nopiv() ? 0 : kept_piv);
+    }
+    std::size_t fac_off = 0, piv_off = 0;   // [.] position of this level in dev_fac_ and dev_piv_
     char* old_work = nullptr;
     for (int l=lvls-1; l>=0; l--) {
       // TaskTimer tl("");
@@ -625,17 +784,21 @@ namespace strumpack {
         }
 
         e_small.wait(copy_stream);
-        gpu::copy_device_to_host_async<scalar_t>
-          (pinned, dev_factors, L.factors_small, copy_stream);
-
-        STRUMPACK_ADD_MEMORY(L.factor_bytes);
-        L.f[0]->host_factors_.reset(new scalar_t[L.factor_size]);
-        scalar_t* host_factors = L.f[0]->host_factors_.get();
+        scalar_t* host_factors = nullptr;
+        if (host_copy) {
+          gpu::copy_device_to_host_async<scalar_t>
+            (pinned, dev_factors, L.factors_small, copy_stream);
+          STRUMPACK_ADD_MEMORY(L.factor_bytes);
+          L.f[0]->host_factors_.reset(new scalar_t[L.factor_size]);
+          host_factors = L.f[0]->host_factors_.get();
+        }
         copy_stream.synchronize();
+        if (host_copy) {
 #pragma omp parallel for
-        for (std::size_t i=0; i<L.factors_small; i++)
-          host_factors[i] = pinned[i];
-        host_factors += L.factors_small;
+          for (std::size_t i=0; i<L.factors_small; i++)
+            host_factors[i] = pinned[i];
+          host_factors += L.factors_small;
+        }
 
         if (!chunks.empty()) {
           scalar_t* pin[2] = {pinned.template as<scalar_t>(),
@@ -647,7 +810,7 @@ namespace strumpack {
 #pragma omp parallel
 #pragma omp single
             {
-              if (c) {
+              if (c && host_copy) {
 #pragma omp task
                 {
                   copy_stream.synchronize();
@@ -685,29 +848,61 @@ namespace strumpack {
                 }
                 events[c].record(streams[s]);
                 events[c].wait(copy_stream);
-                auto& f = *(L.f[n0]);
-                gpu::copy_device_to_host_async<scalar_t>
-                  (pin[c % 2], f.F11_.data(), factors_chunk[c], copy_stream);
+                if (host_copy) {
+                  auto& f = *(L.f[n0]);
+                  gpu::copy_device_to_host_async<scalar_t>
+                    (pin[c % 2], f.F11_.data(), factors_chunk[c], copy_stream);
+                }
               }
             }
           }
           copy_stream.synchronize();
-          auto fc = factors_chunk.back();
+          if (host_copy) {
+            auto fc = factors_chunk.back();
 #pragma omp parallel for
-          for (std::size_t i=0; i<fc; i++)
-            host_factors[i] = pin[(chunks.size()-1) % 2][i];
+            for (std::size_t i=0; i<fc; i++)
+              host_factors[i] = pin[(chunks.size()-1) % 2][i];
+          }
         }
 
-        L.f[0]->pivot_mem_.resize(L.piv_size);
         copy_stream.synchronize();
-        gpu::copy_device_to_host
-          (L.f[0]->pivot_mem_.data(), L.f[0]->piv_, L.piv_size);
-        L.set_factor_pointers(L.f[0]->host_factors_.get());
-        L.set_pivot_pointers(L.f[0]->pivot_mem_.data());
+        // all work of this level is done, keep its factors and pivots
+        if (gmode) {
+          scalar_t* kf = dev_fac_.template as<scalar_t>() + fac_off;
+          int* kp = gpu::nopiv() ? nullptr : dev_piv_.template as<int>() + piv_off;
+          gpu::copy_device_to_device(kf, dev_factors, L.factor_size);
+          if (kp) gpu::copy_device_to_device(kp, L.f[0]->piv_, L.piv_size);
+          L.set_device_pointers(kf, kp);
+          fac_off += L.factor_size;
+          piv_off += L.piv_size;
+        }
+        if (host_copy) {
+          L.f[0]->pivot_mem_.resize(L.piv_size);
+          gpu::copy_device_to_host
+            (L.f[0]->pivot_mem_.data(), L.f[0]->piv_, L.piv_size);
+          L.set_factor_pointers(L.f[0]->host_factors_.get());
+          L.set_pivot_pointers(L.f[0]->pivot_mem_.data());
+        } else {
+          L.set_factor_pointers(L.f[0]->dfac_);
+          for (auto F : L.f) {
+            F->piv_ = F->dpiv_;
+            F->host_ok_ = false;
+          }
+        }
         if (gpu::nopiv())
-          for (auto F : L.f)
-            if (!nopiv_check(F->F11_, F->piv_, F->sep_begin_))
-              err_code = ReturnCode::ZERO_PIVOT;
+          for (auto F : L.f) {
+            const std::size_t dsep = F->dim_sep();
+            if (F->host_ok_) {
+              if (!nopiv_check(F->F11_, F->piv_, F->sep_begin_))
+                err_code = ReturnCode::ZERO_PIVOT;
+            } else {
+              DenseM_t Fh(dsep, dsep);
+              std::vector<int> ph(dsep);
+              gpu::copy_device_to_host(Fh, F->dfac_);
+              if (!nopiv_check(Fh, ph.data(), F->sep_begin_))
+                err_code = ReturnCode::ZERO_PIVOT;
+            }
+          }
 
         std::vector<int> getrf_infos(L.f.size());
         gpu::copy_device_to_host
@@ -747,6 +942,7 @@ namespace strumpack {
   template<typename scalar_t,typename integer_t> void
   FrontGPU<scalar_t,integer_t>::fwd_solve_phase2
   (DenseM_t& b, DenseM_t& bupd, int etree_level, int task_depth) const {
+    check_host_factors();
     if (dim_sep()) {
       DenseMW_t bloc(dim_sep(), b.cols(), b, this->sep_begin_, 0);
       F11_.solve_LU_in_place(bloc, piv_, task_depth);
@@ -764,6 +960,7 @@ namespace strumpack {
   template<typename scalar_t,typename integer_t> void
   FrontGPU<scalar_t,integer_t>::bwd_solve_phase1
   (DenseM_t& y, DenseM_t& yupd, int etree_level, int task_depth) const {
+    check_host_factors();
     if (dim_sep()) {
       DenseMW_t yloc(dim_sep(), y.cols(), y, this->sep_begin_, 0);
       if (y.cols() == 1) {
@@ -782,15 +979,108 @@ namespace strumpack {
   FrontGPU<scalar_t,integer_t>::node_inertia
   (integer_t& neg, integer_t& zero, integer_t& pos) const {
     using real_t = typename RealType<scalar_t>::value_type;
-    for (std::size_t i=0; i<F11_.rows(); i++) {
-      if (piv_[i] != int(i+1)) return ReturnCode::INACCURATE_INERTIA;
-      auto absFii = std::real(F11_(i, i));
+    const std::size_t n = dim_sep();
+    std::vector<scalar_t> Fh;
+    std::vector<int> ph;
+    const scalar_t* D = F11_.data();
+    const int* P = piv_;
+    if (!host_ok_) {
+      // only the device holds the factor, fetch F11 and the pivots
+      Fh.resize(n*n);
+      ph.resize(n);
+      gpu::copy_device_to_host(Fh.data(), dfac_, n*n);
+      if (dpiv_) gpu::copy_device_to_host(ph.data(), dpiv_, n);
+      else std::iota(ph.begin(), ph.end(), 1);
+      D = Fh.data();
+      P = ph.data();
+    }
+    for (std::size_t i=0; i<n; i++) {
+      if (P[i] != int(i+1)) return ReturnCode::INACCURATE_INERTIA;
+      auto absFii = std::real(D[i+i*n]);
       if (absFii > real_t(0.)) pos++;
       else if (absFii < real_t(0.)) neg++;
       else if (absFii == real_t(0.)) zero++;
-      else std::cerr << "F(" << i << "," << i << ")=" << F11_(i,i) << std::endl;
+      else std::cerr << "F(" << i << "," << i << ")=" << D[i+i*n] << std::endl;
     }
     return ReturnCode::SUCCESS;
+  }
+
+  template<typename scalar_t,typename integer_t> void
+  FrontGPU<scalar_t,integer_t>::check_host_factors() const {
+    if (host_ok_) return;
+    std::cerr << "STRUMPACK_GPU_SOLVE=2 skipped the host copy of the factors, "
+      "the host solve is not available" << std::endl;
+    abort();
+  }
+
+  // Solve on the device when this front holds the device factors (STRUMPACK_GPU_SOLVE), else on the host.
+  template<typename scalar_t,typename integer_t> void
+  FrontGPU<scalar_t,integer_t>::multifrontal_solve(DenseM_t& b) const {
+    if (dev_fac_.size() && b.ld() == b.rows()) gpu_solve(b);
+    else {
+      check_host_factors();
+      F_t::multifrontal_solve(b);
+    }
+  }
+
+  // Forward sweep bottom up and backward sweep top down over the levels, as FrontMAGMA::gpu_solve. The rhs goes to the device once and comes back once. Small fronts of a level go through one batched kernel, large fronts through the vendor getrs (two trsm without pivoting) and gemm. All work is on the default stream of the handle, so it is ordered.
+  template<typename scalar_t,typename integer_t> void
+  FrontGPU<scalar_t,integer_t>::gpu_solve(DenseM_t& b) const {
+#if defined(STRUMPACK_USE_HIP)
+    std::cerr << "STRUMPACK_GPU_SOLVE is not available with HIP" << std::endl;
+    abort();
+#else
+    if (!sd_) sd_.reset(new SolveData(this));
+    auto& S = *sd_;
+    const int nrhs = b.cols(), lvls = S.lv.size();
+    const std::size_t n = b.rows();
+    if (S.nrhs != nrhs) S.set_rhs(n, nrhs);
+    scalar_t *db = S.d_b, *dwork = S.d_work;
+    int* dinfo = S.d_info;
+    auto dad = static_cast<gpu::AssembleData<scalar_t>*>(S.d_ad);
+    auto dfd = static_cast<gpu::FrontData<scalar_t>*>(S.d_fd);
+    gpu::copy_host_to_device<scalar_t>(db, b);
+    for (int l=lvls-1; l>=0; l--) {
+      auto& L = S.lv[l];
+      const unsigned int nf = L.f.size();
+      if (L.upd) gpu::memset<scalar_t>(S.d_bu[l%2], 0, L.upd*nrhs);
+      if (l != lvls-1)
+        gpu::extend_add_rhs(n, nrhs, nf, &S.h_ad[L.pos], dad + L.pos);
+      gpu::solve_small_fwd(n, nrhs, L.ns, dfd + L.pos, dad + L.pos);
+      for (std::size_t i=L.ns; i<nf; i++) {
+        const std::size_t d1 = L.f[i]->dim_sep(), d2 = L.f[i]->dim_upd();
+        if (!d1) continue;
+        scalar_t* A = L.f[i]->dfac_;
+        DenseMW_t F11(d1, d1, A, d1), fb(d1, nrhs, db + L.f[i]->sep_begin_, n);
+        getrs_np(S.h, F11, L.f[i]->dpiv_, fb, dinfo, dwork, S.lwork);
+        if (d2) {
+          DenseMW_t F21(d2, d1, A + d1*d1 + d1*d2, d2),
+            fbu(d2, nrhs, S.bu[L.pos+i], d2);
+          gpu::gemm(S.h, Trans::N, Trans::N, scalar_t(-1.), F21, fb,
+                    scalar_t(1.), fbu);
+        }
+      }
+    }
+    for (int l=0; l<lvls; l++) {
+      auto& L = S.lv[l];
+      const unsigned int nf = L.f.size();
+      if (l != 0) {
+        gpu::solve_small_bwd(n, nrhs, L.ns, dfd + L.pos, dad + L.pos);
+        for (std::size_t i=L.ns; i<nf; i++) {
+          const std::size_t d1 = L.f[i]->dim_sep(), d2 = L.f[i]->dim_upd();
+          if (!d1 || !d2) continue;
+          DenseMW_t F12(d1, d2, L.f[i]->dfac_ + d1*d1, d1),
+            fb(d1, nrhs, db + L.f[i]->sep_begin_, n),
+            fbu(d2, nrhs, S.bu[L.pos+i], d2);
+          gpu::gemm(S.h, Trans::N, Trans::N, scalar_t(-1.), F12, fbu,
+                    scalar_t(1.), fb);
+        }
+      }
+      if (l != lvls-1)
+        gpu::extract_rhs(n, nrhs, nf, &S.h_ad[L.pos], dad + L.pos);
+    }
+    gpu::copy_device_to_host<scalar_t>(b, db);
+#endif
   }
 
   // explicit template instantiations

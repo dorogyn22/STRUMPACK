@@ -88,11 +88,29 @@ namespace strumpack {
 
     scalar_t* get_device_F22(scalar_t* dF22) override;
 
+    void multifrontal_solve(DenseM_t& b) const override;
+
   private:
     std::unique_ptr<scalar_t[]> host_factors_, host_Schur_;
     DenseMW_t F11_, F12_, F21_, F22_;
     std::vector<int> pivot_mem_;
     int* piv_ = nullptr;
+
+    // factors kept on the device for STRUMPACK_GPU_SOLVE, per front
+    // F11, F12, F21 in this order, and pivots (null without pivoting)
+    scalar_t* dfac_ = nullptr;
+    int* dpiv_ = nullptr;
+    // false when the host copy of the factors was skipped, F11_ etc.
+    // then point to device memory and must not be dereferenced
+    bool host_ok_ = true;
+    // on the root only: all device factors and pivots, and the data
+    // for the device solve, built at the first solve
+    gpu::DeviceMemory<scalar_t> dev_fac_;
+    gpu::DeviceMemory<int> dev_piv_;
+    struct SolveData;
+    mutable std::unique_ptr<SolveData> sd_;
+    void gpu_solve(DenseM_t& b) const;
+    void check_host_factors() const;
 
     FrontGPU(const FrontGPU&) = delete;
     FrontGPU& operator=(FrontGPU const&) = delete;

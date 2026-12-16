@@ -67,6 +67,18 @@ namespace strumpack {
     template<typename T> void
     extract_rhs(int, int, unsigned int, AssembleData<T>*, AssembleData<T>*);
 
+    /** Solve with the factors of nf small fronts (dim_sep <= 32), one
+     * thread block per front. dfd holds the factor pointers and pivots,
+     * dad has the right hand side (F11) and update (F21) pointers.
+     * Forward: pivots, L, U, then F21 -= F21 * x. Backward: x -= F12 * F21. */
+    template<typename T> void
+    solve_small_fwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad);
+
+    template<typename T> void
+    solve_small_bwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad);
+
   } // end namespace gpu
 } // end namespace strumpack
 

@@ -631,7 +631,91 @@ namespace strumpack {
     }
 
 
+    /**
+     * Forward solve with the factors of small fronts, one thread block
+     * per front, one thread per right hand side column for the
+     * pivots, L and U, then one thread per entry of the update.
+     */
+    template<typename T> __global__ void
+    solve_small_fwd_kernel(int N, int nrhs, FrontData<T>* dfd,
+                           AssembleData<T>* dad) {
+      FrontData<T>& F = dfd[blockIdx.x];
+      AssembleData<T>& R = dad[blockIdx.x];
+      const int n = F.n1, m = F.n2;
+      for (int c=threadIdx.x; c<nrhs; c+=blockDim.x) {
+        T* x = R.F11 + std::size_t(c)*N;
+        if (F.piv)
+          for (int k=0; k<n; k++) {
+            int p = F.piv[k] - 1;
+            T t = x[k];  x[k] = x[p];  x[p] = t;
+          }
+        for (int k=0; k<n; k++)
+          for (int i=k+1; i<n; i++)
+            x[i] -= F.F11[i+k*n] * x[k];
+        for (int k=n-1; k>=0; k--) {
+          x[k] /= F.F11[k+k*n];
+          for (int i=0; i<k; i++)
+            x[i] -= F.F11[i+k*n] * x[k];
+        }
+      }
+      __syncthreads();
+      for (int t=threadIdx.x; t<m*nrhs; t+=blockDim.x) {
+        int r = t % m, c = t / m;
+        T s(0.);
+        for (int k=0; k<n; k++)
+          s += F.F21[r+k*m] * R.F11[k+std::size_t(c)*N];
+        R.F21[r+c*m] -= s;
+      }
+    }
+
+    template<typename T> __global__ void
+    solve_small_bwd_kernel(int N, int nrhs, FrontData<T>* dfd,
+                           AssembleData<T>* dad) {
+      FrontData<T>& F = dfd[blockIdx.x];
+      AssembleData<T>& R = dad[blockIdx.x];
+      const int n = F.n1, m = F.n2;
+      for (int t=threadIdx.x; t<n*nrhs; t+=blockDim.x) {
+        int r = t % n, c = t / n;
+        T s(0.);
+        for (int k=0; k<m; k++)
+          s += F.F12[r+k*n] * R.F21[k+c*m];
+        R.F11[r+std::size_t(c)*N] -= s;
+      }
+    }
+
+    template<typename T> void
+    solve_small_fwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      using T_ = typename cuda_type<T>::value_type;
+      solve_small_fwd_kernel<T_><<<nf, 128>>>
+        (N, nrhs, reinterpret_cast<FrontData<T_>*>(dfd),
+         reinterpret_cast<AssembleData<T_>*>(dad));
+      gpu_check(cudaPeekAtLastError());
+    }
+
+    template<typename T> void
+    solve_small_bwd(int N, int nrhs, unsigned int nf,
+                    FrontData<T>* dfd, AssembleData<T>* dad) {
+      if (!nf) return;
+      using T_ = typename cuda_type<T>::value_type;
+      solve_small_bwd_kernel<T_><<<nf, 128>>>
+        (N, nrhs, reinterpret_cast<FrontData<T_>*>(dfd),
+         reinterpret_cast<AssembleData<T_>*>(dad));
+      gpu_check(cudaPeekAtLastError());
+    }
+
+
     // explicit template instantiations
+    template void solve_small_fwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void solve_small_fwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<float>*, AssembleData<float>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<double>*, AssembleData<double>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<float>>*, AssembleData<std::complex<float>>*);
+    template void solve_small_bwd(int, int, unsigned int, FrontData<std::complex<double>>*, AssembleData<std::complex<double>>*);
+
     template void assemble(unsigned int, AssembleData<float>*, AssembleData<float>*);
     template void assemble(unsigned int, AssembleData<double>*, AssembleData<double>*);
     template void assemble(unsigned int, AssembleData<std::complex<float>>*, AssembleData<std::complex<float>>*);
