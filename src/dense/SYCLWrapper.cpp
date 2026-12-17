@@ -270,18 +270,30 @@ namespace strumpack {
                            CopyDir dir, Stream& s) {
       get_sycl_queue(s).memcpy(dest, src, count);
     }
+    //// a 2D copy as one contiguous memcpy per row of height, or one memcpy when both pitches equal the width
+    static sycl::event copy_rows(sycl::queue& q, void* dest, std::size_t dpitch,
+                                 const void* src, std::size_t spitch,
+                                 std::size_t width, std::size_t height) {
+      if (dpitch == width && spitch == width)
+        return q.memcpy(dest, src, width*height);
+      sycl::event e;
+      for (std::size_t r=0; r<height; r++)
+        e = q.memcpy(static_cast<char*>(dest) + r*dpitch,
+                     static_cast<const char*>(src) + r*spitch, width);
+      return e;
+    }
     void device_copy_2D(void* dest, std::size_t dpitch,
                         const void* src, std::size_t spitch,
                         std::size_t width, std::size_t height, CopyDir dir) {
-      get_sycl_queue().ext_oneapi_memcpy2d
-        (dest, dpitch, src, spitch, width, height).wait();
+      auto& q = get_sycl_queue();
+      copy_rows(q, dest, dpitch, src, spitch, width, height);
+      q.wait();
     }
     void device_copy_2D_async(void* dest, std::size_t dpitch,
                               const void* src, std::size_t spitch,
                               std::size_t width, std::size_t height,
                               CopyDir dir, Stream& s) {
-      get_sycl_queue().ext_oneapi_memcpy2d
-        (dest, dpitch, src, spitch, width, height);
+      copy_rows(get_sycl_queue(), dest, dpitch, src, spitch, width, height);
     }
 
     std::size_t available_memory() {
@@ -446,8 +458,8 @@ namespace strumpack {
          const DenseMatrix<scalar_t>& A, const DenseMatrix<scalar_t>& B, DenseMatrix<scalar_t>& C) {
       auto& q = get_sycl_queue(handle);
       if (B.data() != C.data())
-        q.ext_oneapi_memcpy2d(C.data(), C.ld()*sizeof(scalar_t), B.data(), B.ld()*sizeof(scalar_t),
-                              C.rows()*sizeof(scalar_t), C.cols());
+        copy_rows(q, C.data(), C.ld()*sizeof(scalar_t), B.data(), B.ld()*sizeof(scalar_t),
+                  C.rows()*sizeof(scalar_t), C.cols());
       oneapi::mkl::blas::column_major::trmm
         (q, S2MKLOp(side), U2MKLOp(uplo), T2MKLOp(trans), D2MKLOp(diag),
          C.rows(), C.cols(), alpha, A.data(), A.ld(), C.data(), C.ld());
